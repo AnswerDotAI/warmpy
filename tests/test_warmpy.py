@@ -1,4 +1,6 @@
-import os, subprocess, sys
+import hashlib, json, os, select, signal, socket, struct, subprocess, sys, threading
+
+import pytest
 
 APP = r'''
 import os
@@ -6,9 +8,9 @@ from warmpy import warm_parse
 
 @warm_parse
 def main(
-    msg:str='hi',  # What to say, or a mode: stdin, cwd, env, ppid, boom
-    code:int=0,    # Exit code to return
-    sleep:float=0, # Seconds to sleep before answering
+    msg:str='hi',  # Message, or stdin/cwd/env/ppid/boom
+    code:int=0,    # Exit code
+    sleep:float=0, # Delay before replying
 ):
     "warmpy test app"
     import sys, time
@@ -19,196 +21,162 @@ def main(
     elif msg == 'cwd': msg = os.getcwd()
     elif msg == 'env': msg = os.environ.get('WARMTEST', '')
     elif msg == 'ppid': msg = str(os.getppid())
+    elif msg == 'hold':
+        print(f'ready pid={os.getpid()}', flush=True)
+        sys.stdin.readline()
+        msg = 'released'
     elif msg == 'boom': raise ValueError('boom')
     print(f'{msg} pid={os.getpid()}')
     return code
 '''
-
-def run(tmp, *args, env=None, input=None, cwd=None):
-    e = dict(os.environ, PYTHONPATH=str(tmp), XDG_RUNTIME_DIR=str(tmp/'run'))
-    if env: e.update(env)
-    return subprocess.run([sys.executable, '-c', 'import sys; from app import main; sys.exit(main())', *args],
-        capture_output=True, text=True, env=e, timeout=30, input=input, cwd=cwd)
-
-def pid_of(r): return int(r.stdout.rsplit('pid=', 1)[1])
-
-def test_warmpy(tmp_path):
-    (tmp_path/'app.py').write_text(APP)
-    (tmp_path/'run').mkdir()
-    try:
-        r1 = run(tmp_path)
-        assert r1.returncode==0, r1.stderr
-        assert r1.stdout.startswith('hi pid=')
-        r2 = run(tmp_path)
-        assert pid_of(r2)==pid_of(r1)                    # second call reused the warm server
-        r3 = run(tmp_path, '--msg', 'bye', '--code', '3')
-        assert r3.returncode==3 and r3.stdout.startswith('bye')   # args and exit code pass through
-        assert pid_of(r3)==pid_of(r1)
-        rc = run(tmp_path, env={'WARMPY': '0'})
-        assert rc.returncode==0 and pid_of(rc)!=pid_of(r1)        # WARMPY=0 runs in the client process
-        rs = run(tmp_path, '--warmpy-stop')
-        assert rs.returncode==0
-        r4 = run(tmp_path)
-        assert pid_of(r4)!=pid_of(r1)                    # stop worked: a fresh server took over
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def popen(tmp, *args):
-    e = dict(os.environ, PYTHONPATH=str(tmp), XDG_RUNTIME_DIR=str(tmp/'run'))
-    return subprocess.Popen([sys.executable, '-c', 'import sys; from app import main; sys.exit(main())', *args],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
-
-def test_concurrent(tmp_path):
-    (tmp_path/'app.py').write_text(APP)
-    (tmp_path/'run').mkdir()
-    try:
-        run(tmp_path)                                    # warm up: supervisor and first worker
-        ps = [popen(tmp_path, '--sleep', '0.6') for _ in range(2)]
-        outs = [p.communicate(timeout=15) for p in ps]
-        assert all(p.returncode==0 for p in ps), outs
-        pids = {o[0].rsplit('pid=', 1)[1] for o in outs}
-        assert len(pids)==2   # a second worker spawns only when the first is busy, so two pids proves concurrency
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def test_transparency(tmp_path):
-    (tmp_path/'app.py').write_text(APP)
-    (tmp_path/'run').mkdir()
-    sub = tmp_path/'sub'
-    sub.mkdir()
-    try:
-        base = pid_of(run(tmp_path))
-        r = run(tmp_path, '--msg', 'stdin', input='knock knock')
-        assert r.stdout.startswith('knock knock ') and pid_of(r)==base   # stdin reaches the worker
-        r = run(tmp_path, '--msg', 'cwd', cwd=sub)
-        assert r.stdout.startswith(str(sub)) and pid_of(r)==base         # caller's cwd, not the server's
-        r = run(tmp_path, '--msg', 'env', env={'WARMTEST': 'zap'})
-        assert r.stdout.startswith('zap ') and pid_of(r)==base           # caller's env, not the server's
-        r = run(tmp_path, '--msg', 'boom')
-        assert r.returncode==1 and 'ValueError: boom' in r.stderr and 'pid=' not in r.stdout
-        assert pid_of(run(tmp_path))==base                               # the worker survived the exception
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def test_crash_recovery(tmp_path):
-    import signal, time
-    (tmp_path/'app.py').write_text(APP)
-    (tmp_path/'run').mkdir()
-    try:
-        w1 = pid_of(run(tmp_path))
-        os.kill(w1, signal.SIGKILL)                          # kill the worker; the supervisor lives
-        r = run(tmp_path)
-        assert r.returncode==0 and pid_of(r)!=w1             # a fresh worker serves
-        sup = int(run(tmp_path, '--msg', 'ppid').stdout.split(' ')[0])
-        os.kill(sup, signal.SIGKILL)                         # kill the supervisor: the socket file is left behind
-        time.sleep(0.2)
-        assert list((tmp_path/'run').glob('*.sock'))         # stale socket present
-        assert run(tmp_path).returncode==0                   # recovered: unlink and respawn
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def test_mismatch(tmp_path):
-    import hashlib, socket, struct, threading
-    (tmp_path/'app.py').write_text(APP)
-    rundir = tmp_path/'run'
-    rundir.mkdir()
-    h = hashlib.sha1(f'app:main|{sys.executable}'.encode()).hexdigest()[:16]
-    spath = rundir/f'warmpy-{h}.sock'
-    srv = socket.socket(socket.AF_UNIX)
-    old = os.getcwd()
-    os.chdir(rundir)
-    try: srv.bind(spath.name)
-    finally: os.chdir(old)
-    srv.listen()
-    got = {}
-    def fake():
-        conn, _ = srv.accept()
-        with conn:
-            conn.sendall(struct.pack('!I', 5) + b'WRONG')
-            n = struct.unpack('!I', conn.recv(4))[0]
-            got['req'] = conn.recv(n)
-            spath.unlink()      # a real outdated server unlinks on its way out
-        srv.close()
-    threading.Thread(target=fake, daemon=True).start()
-    try:
-        r = run(tmp_path)
-        assert r.returncode==0 and 'hi pid=' in r.stdout     # a real server took over
-        assert b'stop' in got['req']                         # the impostor was told to stop
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def test_interrupt(tmp_path):
-    import signal
-    (tmp_path/'app.py').write_text(APP)
-    (tmp_path/'run').mkdir()
-    try:
-        base = pid_of(run(tmp_path))
-        p = popen(tmp_path, '--sleep', '10')
-        assert p.stdout.readline().startswith('sleeping')    # the request is running in the worker
-        p.send_signal(signal.SIGINT)
-        p.communicate(timeout=5)
-        assert p.returncode==130
-        assert pid_of(run(tmp_path))==base                   # the worker survived the interrupt
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def test_burst(tmp_path):
-    (tmp_path/'app.py').write_text(APP)
-    (tmp_path/'run').mkdir()
-    try:
-        ps = [popen(tmp_path) for _ in range(5)]             # no server yet: bind race, then queueing
-        outs = [p.communicate(timeout=20) for p in ps]
-        assert all(p.returncode==0 for p in ps), outs
-        pids = {o[0].rsplit('pid=', 1)[1].strip() for o in outs}
-        assert 1 <= len(pids) <= 4                           # served by at most `cap` workers
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def test_workers_kwarg(tmp_path):
-    (tmp_path/'app.py').write_text(APP.replace('@warm_parse', '@warm_parse(workers=1)'))
-    (tmp_path/'run').mkdir()
-    try:
-        run(tmp_path)
-        ps = [popen(tmp_path, '--sleep', '0.4') for _ in range(2)]
-        outs = [p.communicate(timeout=15) for p in ps]
-        assert all(p.returncode==0 for p in ps), outs
-        pids = {o[0].rsplit('pid=', 1)[1].strip() for o in outs}
-        assert len(pids)==1                                  # workers=1 serializes onto one worker
-    finally: run(tmp_path, '--warmpy-stop')
-
-
-def test_once(tmp_path):
-    (tmp_path/'app.py').write_text(APP)
-    (tmp_path/'run').mkdir()
-    r = run(tmp_path, '--msg', 'solo', '--warmpy-once')
-    assert r.returncode==0, r.stderr
-    assert r.stdout.startswith('solo pid=')
-    assert not list((tmp_path/'run').iterdir())   # ran in-process: no socket, no server, no log
-
 
 VAR_APP = r'''
 import os
 from warmpy import warm_parse
 
 @warm_parse
-def main(
-    x:int,          # First value
-    *ys:int,        # More values
-    tot:bool=False, # Print the total?
-):
+def main(x:int, *ys:int, tot:bool=False):
     "warmpy variadic test app"
     print(f'{x+sum(ys) if tot else x} pid={os.getpid()}')
 '''
 
-def test_varargs(tmp_path):
-    (tmp_path/'app.py').write_text(VAR_APP)
-    (tmp_path/'run').mkdir()
-    try:
-        r1 = run(tmp_path, '2', '3', '4', '--tot')
-        assert r1.returncode==0, r1.stderr
-        assert r1.stdout.startswith('9 pid=')                   # positional values reach the function
-        r2 = run(tmp_path, '2', '3', '4', '--tot')
-        assert pid_of(r2)==pid_of(r1)                           # through the warm worker, not a cold fallback
-        rc = run(tmp_path, '2', '3', '4', '--tot', '--warmpy-once')
-        assert rc.stdout.startswith('9 pid=') and pid_of(rc)!=pid_of(r1)   # and through the in-process call
-    finally: run(tmp_path, '--warmpy-stop')
+
+class App:
+    def __init__(self, root):
+        self.root, self.children = root, []
+        (root/'app.py').write_text(APP)
+        (root/'run').mkdir()
+        self.env = dict(os.environ, PYTHONPATH=str(root), XDG_RUNTIME_DIR=str(root/'run'))
+        self.command = [sys.executable, '-c', 'import sys; from app import main; sys.exit(main())']
+
+    def run(self, *args, env=None, **kwargs):
+        return subprocess.run(self.command + list(args), capture_output=True, text=True, timeout=30,
+            env=self.env | (env or {}), **kwargs)
+
+    def start(self, *args):
+        process = subprocess.Popen(self.command + list(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=self.env)
+        self.children.append(process)
+        return process
+
+
+@pytest.fixture
+def app(tmp_path):
+    app = App(tmp_path)
+    try: yield app
+    finally:
+        for process in app.children:
+            if process.poll() is None: process.kill()
+            process.communicate(timeout=5)
+        app.run('--warmpy-stop')
+
+
+def pid_of(result): return int(result.stdout.rsplit('pid=', 1)[1])
+
+
+def ready(*processes):
+    streams = {process.stdout: process for process in processes}
+    readable = select.select(list(streams), [], [], 5)[0]
+    assert readable, 'client did not become ready'
+    return streams[readable[0]], readable[0].readline()
+
+
+def test_transparent_calls_interrupt_and_restart(app):
+    once = app.run('--msg', 'solo', '--warmpy-once')
+    assert once.returncode == 0 and once.stdout.startswith('solo pid=') and not list((app.root/'run').iterdir())
+    first = app.run()
+    assert first.returncode == 0 and first.stdout.startswith('hi pid='), first.stderr
+    worker = pid_of(first)
+    assert pid_of(app.run()) == worker
+    result = app.run('--msg', 'bye', '--code', '3')
+    assert result.returncode == 3 and result.stdout.startswith('bye pid=') and pid_of(result) == worker
+    result = app.run('--msg', 'stdin', input='knock knock')
+    assert result.stdout.startswith('knock knock pid=') and pid_of(result) == worker
+    sub = app.root/'sub'
+    sub.mkdir()
+    result = app.run('--msg', 'cwd', cwd=sub)
+    assert result.stdout.startswith(f'{sub} pid=') and pid_of(result) == worker
+    result = app.run('--msg', 'env', env={'WARMTEST': 'zap'})
+    assert result.stdout.startswith('zap pid=') and pid_of(result) == worker
+    result = app.run('--msg', 'env')
+    assert result.stdout.startswith(' pid=') and pid_of(result) == worker  # per-call environment doesn't leak
+    result = app.run('--msg', 'boom')
+    assert result.returncode == 1 and 'ValueError: boom' in result.stderr and not result.stdout
+    assert pid_of(app.run()) == worker
+    process = app.start('--sleep', '10')
+    assert ready(process)[1] == 'sleeping\n'
+    process.send_signal(signal.SIGINT)
+    process.communicate(timeout=5)
+    assert process.returncode == 130 and pid_of(app.run()) == worker
+    cold = app.run(env={'WARMPY': '0'})
+    assert cold.returncode == 0 and pid_of(cold) != worker
+    assert pid_of(app.run()) == worker  # bypass didn't stop or replace the warm worker
+    assert app.run('--warmpy-stop').returncode == 0
+    assert pid_of(app.run()) != worker
+
+
+@pytest.mark.parametrize('workers', [1, 4])
+def test_cold_start_race_and_worker_limit(app, workers):
+    (app.root/'app.py').write_text(APP.replace('@warm_parse', f'@warm_parse(workers={workers})'))
+    processes = [app.start('--msg', 'hold') for _ in range(workers + 1)]
+    waiting, active = set(processes), {}
+    for _ in range(workers):
+        process, line = ready(*waiting)
+        waiting.remove(process)
+        active[process] = int(line.rsplit('pid=', 1)[1])
+    assert len(set(active.values())) == workers  # calls remain overlapped until stdin releases them
+    first = next(iter(active))
+    output = [first.communicate(input='go\n', timeout=5)]
+    queued, line = ready(*waiting)
+    assert int(line.rsplit('pid=', 1)[1]) == active[first]  # extra caller reuses the freed slot, not an additional worker
+    output += [process.communicate(input='go\n', timeout=5) for process in processes if process is not first]
+    assert all(process.returncode == 0 for process in processes), output
+    assert pid_of(app.run()) in active.values()  # workers remain usable after the burst
+
+
+def test_worker_supervisor_and_version_recovery(app):
+    worker = pid_of(app.run())
+    os.kill(worker, signal.SIGKILL)
+    result = app.run()
+    assert result.returncode == 0 and pid_of(result) != worker
+    supervisor = int(app.run('--msg', 'ppid').stdout.split()[0])
+    os.kill(supervisor, signal.SIGKILL)
+    assert list((app.root/'run').glob('*.sock'))  # dead supervisor left its socket behind
+    assert app.run().returncode == 0  # stale socket is removed and a new supervisor takes over
+    assert app.run('--warmpy-stop').returncode == 0
+
+    h = hashlib.sha1(f'app:main|{sys.executable}'.encode()).hexdigest()[:16]
+    path = app.root/'run'/f'warmpy-{h}.sock'
+    with socket.socket(socket.AF_UNIX) as server:
+        # chdir only for bind: Unix socket path-length limits also apply to pytest's temporary directories.
+        previous = os.getcwd()
+        os.chdir(path.parent)
+        try: server.bind(path.name)
+        finally: os.chdir(previous)
+        server.listen()
+        server.settimeout(5)
+        requests = []
+        def outdated():
+            connection, _ = server.accept()
+            with connection:
+                connection.settimeout(5)
+                connection.sendall(struct.pack('!I', 5) + b'WRONG')
+                length = struct.unpack('!I', connection.recv(4))[0]
+                requests.append(json.loads(connection.recv(length)))
+                path.unlink()
+        peer = threading.Thread(target=outdated)
+        peer.start()
+        try: result = app.run()
+        finally: peer.join(timeout=5)
+        assert not peer.is_alive() and requests == [{'op': 'stop'}]
+    assert result.returncode == 0 and result.stdout.startswith('hi pid='), result.stderr
+    assert pid_of(app.run()) == pid_of(result)
+
+
+def test_variadic_arguments_warm_and_cold(app):
+    (app.root/'app.py').write_text(VAR_APP)
+    first = app.run('2', '3', '4', '--tot')
+    assert first.returncode == 0 and first.stdout.startswith('9 pid='), first.stderr
+    assert pid_of(app.run('2', '3', '4', '--tot')) == pid_of(first)
+    cold = app.run('2', '3', '4', '--tot', '--warmpy-once')
+    assert cold.returncode == 0 and cold.stdout.startswith('9 pid=') and pid_of(cold) != pid_of(first)
