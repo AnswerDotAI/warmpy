@@ -7,7 +7,7 @@ name = "warmpy"
 dynamic = ["version"]
 description = "Keeps Python CLIs warm by holding their slow imports loaded in a background process that starts and stops itself"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{name = "Jeremy Howard", email = "github@jhoward.fastmail.fm"}]
 classifiers = [
@@ -27,6 +27,7 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/AnswerDotAI/warmpy"
 Repository = "https://github.com/AnswerDotAI/warmpy"
+Documentation = "https://AnswerDotAI.github.io/warmpy/"
 
 [tool.setuptools.dynamic]
 version = { attr = "warmpy.__version__" }
