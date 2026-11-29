@@ -29,6 +29,8 @@ Homepage = "https://github.com/AnswerDotAI/warmpy"
 Repository = "https://github.com/AnswerDotAI/warmpy"
 Documentation = "https://AnswerDotAI.github.io/warmpy/"
 
+[project.entry-points.nbdev]
+warmpy = "warmpy._modidx:d"
 [tool.setuptools.dynamic]
 version = { attr = "warmpy.__version__" }
 

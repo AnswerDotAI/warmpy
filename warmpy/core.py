@@ -1,14 +1,64 @@
-"Run CLI functions in a background process that keeps slow imports loaded."
+"""Keep Python CLIs warm by holding slow imports loaded in a background worker process.
+
+`warm_parse` replaces `fastcore.script.call_parse` so slow imports stay loaded across invocations. Argument parsing still runs in the calling process (`--help` and usage errors never start a worker), and stdin, stdout, stderr, cwd, environment variables, Ctrl-C, and exit codes behave like a normal command.
+
+Keep the decorated module lightweight and place heavy imports inside the function body. Pass `--warmpy-stop` to stop the background worker after editable changes, or `--warmpy-once` (or `WARMPY=0`) to run directly in the calling process.
+
+```python
+@warm_parse(idle=1800, workers=4)
+def main(
+    path: str = None, # File to process; reads stdin if omitted
+):
+    "Process a file."
+    from .core import process
+    process(path)
+```
+"""
+# - title: Warm CLI decorator
+
 import asyncio, hashlib, inspect, json, os, signal, socket, struct, subprocess, sys, threading, time, traceback
 from contextlib import suppress
 from functools import partial, wraps
 from importlib import import_module, metadata
 from pathlib import Path
+from typing import Callable
 from fastcore.script import parse_cli
 from fastcore.foundation import working_directory
 from fastcore.xtras import trace
 
 __all__ = ['warm_parse']
+
+
+def warm_parse(
+    func: Callable = None, # CLI function to wrap; omit to configure options as `@warm_parse(...)`
+    *,
+    idle: int = 1800,      # Seconds of inactivity before idle workers and supervisor exit
+    workers: int = 4,      # Maximum concurrent background worker processes
+    pos: list[str] = None, # Parameter names exposed as positional CLI arguments (passed to `parse_cli`)
+) -> Callable:             # Wrapped CLI entrypoint callable directly in Python or from `sys.argv`
+    """Like `fastcore.script.call_parse`, running the function body in a warm background worker process.
+
+    Direct Python calls with arguments bypass warmpy and call `func` directly. Falls back silently to running in-process if `WARMPY=0`, `--warmpy-once`, `--pdb`, or platforms lacking `socket.send_fds` are used.
+    """
+    if func is None: return partial(warm_parse, idle=idle, workers=workers, pos=pos)
+    target = f'{func.__module__}:{func.__qualname__}'
+    @wraps(func)
+    def _f(*args, **kwargs):
+        if args or kwargs: return func(*args, **kwargs)
+        once,stop = _pop_flag('--warmpy-once'),_pop_flag('--warmpy-stop')
+        if stop: return _stop_server(target)
+        pargs,pa,pdb = parse_cli(func, pos=pos)
+        if pdb: return _cold_call(trace(func), pargs, pa)
+        if once or os.environ.get('WARMPY') == '0' or not hasattr(socket, 'send_fds'): return _cold_call(func, pargs, pa)
+        return _warm_call(func, target, pargs, pa, idle, workers)
+    return _f
+
+
+def _pop_flag(flag):
+    "Remove `flag` from `sys.argv`, returning whether it was there"
+    if flag not in sys.argv: return False
+    sys.argv.remove(flag)
+    return True
 
 def _sockpath(target):
     d = os.environ.get('XDG_RUNTIME_DIR')
@@ -36,7 +86,6 @@ def _recvall(s, n):
 
 def _recv_frame(s): return _recvall(s, struct.unpack('!I', _recvall(s, 4))[0])
 
-# --- client ---
 
 def _in_sockdir(path):
     "chdir to the socket's directory, so AF_UNIX names stay under the OS path-length cap."
@@ -111,7 +160,6 @@ def _stop_server(target):
         with suppress(Exception): _recv_frame(s)
     return 0
 
-# --- server ---
 
 def _watch(conn, active):
     "Interrupt the running call if the client sends SIGINT or vanishes."
@@ -167,7 +215,7 @@ def _handle(conn, func):
     _send_frame(conn, json.dumps(dict(exit=code)).encode())
     return False
 
-def work(target, ctlfd, idle):
+def _work(target, ctlfd, idle):
     "Worker: import `target` once, then serve connections handed over `ctlfd` one at a time."
     mod, qual = target.split(':')
     func = getattr(import_module(mod), qual)
@@ -202,7 +250,7 @@ class _Worker:
         self.busy = False
         if self.conn: self.conn.close()
 
-def supervise(target, path, idle, cap=4):
+def _supervise(target, path, idle, cap=4):
     "Own the socket, never import the app, and hand each connection to an idle worker, spawning up to `cap` of them."
     import selectors
     path = Path(path)
@@ -265,25 +313,3 @@ def supervise(target, path, idle, cap=4):
         with suppress(OSError): Path(path).unlink()
         for w in workers: w.ctl.close()  # EOF tells idle workers to exit
 
-# --- decorator ---
-
-def _pop_flag(flag):
-    "Remove `flag` from `sys.argv`, returning whether it was there"
-    if flag not in sys.argv: return False
-    sys.argv.remove(flag)
-    return True
-
-def warm_parse(func=None, *, idle=1800, workers=4, pos=None):
-    "Like `fastcore.script.call_parse`, but the function body runs in a warm background process."
-    if func is None: return partial(warm_parse, idle=idle, workers=workers, pos=pos)
-    target = f'{func.__module__}:{func.__qualname__}'
-    @wraps(func)
-    def _f(*args, **kwargs):
-        if args or kwargs: return func(*args, **kwargs)
-        once,stop = _pop_flag('--warmpy-once'),_pop_flag('--warmpy-stop')
-        if stop: return _stop_server(target)
-        pargs,pa,pdb = parse_cli(func, pos=pos)
-        if pdb: return _cold_call(trace(func), pargs, pa)
-        if once or os.environ.get('WARMPY') == '0' or not hasattr(socket, 'send_fds'): return _cold_call(func, pargs, pa)
-        return _warm_call(func, target, pargs, pa, idle, workers)
-    return _f
