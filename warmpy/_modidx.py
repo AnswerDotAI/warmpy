@@ -5,5 +5,7 @@ d = { 'settings': { 'branch': 'main',
                 'git_url': 'https://github.com/AnswerDotAI/warmpy',
                 'doc_host': 'https://AnswerDotAI.github.io',
                 'doc_baseurl': '/warmpy'},
-  'syms': { 'warmpy.core': { 'warmpy.core': ('docs/api/core.html', 'warmpy/core.py'),
-                             'warmpy.core.warm_parse': ('docs/api/core.html#warm_parse', 'warmpy/core.py')}}}
+  'syms': { 'warmpy.core': { 'warmpy.core': ('api/core.html', 'warmpy/core.py'),
+                             'warmpy.core.warm_parse': ('api/core.html#warm_parse', 'warmpy/core.py')}}}
+
+docs = {'API': ['warmpy.core']}
