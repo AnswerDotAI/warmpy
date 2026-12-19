@@ -71,8 +71,7 @@ def _token(target):
     top = target.split(':')[0].split('.')[0]
     try: pv = metadata.version(top)
     except Exception: pv = ''
-    from warmpy import __version__
-    return f'{__version__}|{top}={pv}|{sys.executable}'
+    return f'{metadata.version("warmpy")}|{top}={pv}|{sys.executable}'
 
 def _send_frame(s, data): s.sendall(struct.pack('!I', len(data)) + data)
 

@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "warmpy"
-dynamic = ["version"]
 description = "Keeps Python CLIs warm by holding their slow imports loaded in a background process that starts and stops itself"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,6 +15,7 @@ classifiers = [
 ]
 
 dependencies = ["fastcore>=2.2.30"]
+version = "0.1.2"
 
 [project.optional-dependencies]
 dev = [
@@ -31,8 +31,5 @@ Documentation = "https://AnswerDotAI.github.io/warmpy/"
 
 [project.entry-points.fastship]
 warmpy = "warmpy._modidx:d"
-[tool.setuptools.dynamic]
-version = { attr = "warmpy.__version__" }
-
 [tool.setuptools.packages.find]
 include = ["warmpy"]
