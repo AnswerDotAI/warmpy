@@ -39,7 +39,7 @@ def warm_parse(
 ) -> Callable:             # Wrapped CLI entrypoint callable directly in Python or from `sys.argv`
     """Like `fastcore.script.call_parse`, running the function body in a warm background worker process.
 
-    Direct Python calls with arguments bypass warmpy and call `func` directly. Falls back silently to running in-process if `WARMPY=0`, `--warmpy-once`, `--pdb`, or platforms lacking `socket.send_fds` are used.
+    Direct Python calls with arguments bypass warmpy and call `func` directly. Falls back silently to running in-process if `WARMPY=0`, `--warmpy-once`, `--pdb`, or platforms lacking `socket.send_fds` are used. After dispatch, a lost reply stops the command with an unknown outcome. Warmpy never runs it again.
     """
     if func is None: return partial(warm_parse, idle=idle, workers=workers, pos=pos)
     target = f'{func.__module__}:{func.__qualname__}'
@@ -50,8 +50,7 @@ def warm_parse(
         if stop: return _stop_server(target)
         pargs,pa,pdb = parse_cli(func, pos=pos)
         if workers>0 and not (once or pdb) and os.environ.get('WARMPY')!='0' and hasattr(socket, 'send_fds'):
-            with suppress(Exception):
-                if (code := _warm_call(target, pargs, pa, idle, workers)) is not None: return code
+            if (code := _warm_call(target, pargs, pa, idle, workers)) is not None: return code
         return _run(trace(func) if pdb else func, pargs, pa)
     return _f
 
@@ -116,9 +115,7 @@ def _spawn(target, path, idle, workers):
         time.sleep(0.1)
     return None
 
-def _request(s, args, kw):
-    req = json.dumps(dict(op='call', args=args, kw=kw, cwd=os.getcwd(), env=dict(os.environ))).encode()
-    socket.send_fds(s, [struct.pack('!I', len(req))], [0, 1, 2])
+def _request(s, req):
     s.sendall(req)
     old = signal.signal(signal.SIGINT, lambda *a: s.sendall(b'\x03'))
     try: return json.loads(_recv_frame(s))['exit']
@@ -136,13 +133,24 @@ def _stop_server(target):
     return 0
 
 def _warm_call(target, args, kw, idle, workers):
-    path, tok = _sockpath(target), _token(target).encode()
-    for _ in range(2):
-        s = _try_connect(path) or _spawn(target, path, idle, workers)
-        if s is None: return
-        with s:
-            if _recv_frame(s) == tok: return _request(s, args, kw)
-            _stop(s)
+    "Return None only while it is safe to run the command locally."
+    s = None
+    try:
+        req = json.dumps(dict(op='call', args=args, kw=kw, cwd=os.getcwd(), env=dict(os.environ))).encode()
+        path, tok = _sockpath(target), _token(target).encode()
+        for _ in range(2):
+            s = _try_connect(path) or _spawn(target, path, idle, workers)
+            if s is None: return
+            if _recv_frame(s) == tok: break
+            with s: _stop(s)
+        else: return
+        socket.send_fds(s, [struct.pack('!I', len(req))], [0, 1, 2])
+    except Exception:
+        if s is not None: s.close()
+        return
+    with s:
+        try: return _request(s, req)
+        except Exception as e: raise SystemExit(f'warmpy: command may have run, no exit status received: {e}') from None
 
 def _run(func, args, kw):
     try:

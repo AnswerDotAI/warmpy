@@ -32,7 +32,7 @@ The module that holds the wrapped function must import fast. Heavy imports go in
 
 ## The rule
 
-Running through the background process changes nothing except speed. The function gets the same arguments, reads the same stdin, writes to the same terminal, sees the same working directory and the same environment variables, and produces the same exit code. Ctrl-C still stops it. The command hands its own stdin, stdout, and stderr to the background process, and sends its current directory and environment on every call. If the background process is missing or broken, the command imports the library and runs the function itself.
+The worker gets the command's arguments, stdin, stdout, stderr, working directory and environment. It returns the function's exit code. Ctrl-C still interrupts the running function.
 
 ## Processes
 
@@ -40,7 +40,9 @@ The first call starts a supervisor and one worker. The supervisor owns the socke
 
 ## Failures
 
-Every failure has a fixed recovery, and none of them reaches the user. If the socket file exists but nothing answers for a second, the command deletes the file and starts fresh. If the background process was built from an older version of the package, the command tells it to exit and starts fresh; every connection begins with a version check. If two commands race to start the background process, one wins and the other connects to the winner. If a worker dies mid-request, that command falls back to running the function itself. The worst outcome warmpy permits is a slow one.
+warmpy checks the version before sending a request. It stops an outdated server and starts a new one. If two commands start servers at once, both use the first one to bind the socket. If a socket refuses connections for a second, warmpy removes the stale socket. If setup fails before dispatch, the caller runs the function itself.
+
+Once warmpy starts sending the request body, the worker may have run the command even if the caller never gets an exit code. In that case the caller reports the uncertain outcome and exits with status 1. Check the result before retrying.
 
 ## Stale code
 
