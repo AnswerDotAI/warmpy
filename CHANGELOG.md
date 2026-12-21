@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.3
+
+### Bug Fixes
+
+- Avoid running a command twice after losing the worker's reply ([#3](https://github.com/AnswerDotAI/warmpy/pull/3)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.2
 
 ### Bug Fixes
