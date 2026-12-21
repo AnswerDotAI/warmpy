@@ -1,6 +1,7 @@
-import hashlib, json, os, select, signal, socket, struct, subprocess, sys, threading
+import json, os, select, signal, socket, subprocess, sys, threading
 
 import pytest
+from warmpy.core import _in_sockdir, _try_connect, _recv_frame, _send_frame
 
 APP = r'''
 import os
@@ -80,6 +81,10 @@ def ready(*processes):
     assert readable, 'client did not become ready'
     return streams[readable[0]], readable[0].readline()
 
+def held(*processes):
+    process,line = ready(*processes)
+    return process, int(line.removeprefix('ready pid='))
+
 
 def test_transparent_calls_interrupt_and_restart(app):
     once = app.run('--msg', 'solo', '--warmpy-once')
@@ -121,18 +126,29 @@ def test_cold_start_race_and_worker_limit(app, workers):
     processes = [app.start('--msg', 'hold') for _ in range(workers + 1)]
     waiting, active = set(processes), {}
     for _ in range(workers):
-        process, line = ready(*waiting)
+        process, pid = held(*waiting)
         waiting.remove(process)
-        active[process] = int(line.rsplit('pid=', 1)[1])
+        active[process] = pid
     assert len(set(active.values())) == workers  # calls remain overlapped until stdin releases them
     first = next(iter(active))
     output = [first.communicate(input='go\n', timeout=5)]
-    queued, line = ready(*waiting)
-    assert int(line.rsplit('pid=', 1)[1]) == active[first]  # extra caller reuses the freed slot, not an additional worker
+    _, pid = held(*waiting)
+    assert pid == active[first]  # extra caller reuses the freed slot, not an additional worker
     output += [process.communicate(input='go\n', timeout=5) for process in processes if process is not first]
     assert all(process.returncode == 0 for process in processes), output
     assert pid_of(app.run()) in active.values()  # workers remain usable after the burst
 
+
+def test_queued_client_survives_worker_exit(app):
+    (app.root/'app.py').write_text(APP.replace('@warm_parse', '@warm_parse(workers=1)'))
+    running = app.start('--msg', 'hold')
+    _, worker = held(running)
+    with _try_connect(next((app.root/'run').glob('*.sock'))) as queued:
+        queued.settimeout(4)
+        _recv_frame(queued)  # supervisor accepted this connection while its only worker was busy
+        _send_frame(queued, b'{"op":"stop"}')
+        os.kill(worker, signal.SIGKILL)
+        assert json.loads(_recv_frame(queued))['exit']==0
 
 def test_worker_supervisor_and_version_recovery(app):
     worker = pid_of(app.run())
@@ -141,18 +157,12 @@ def test_worker_supervisor_and_version_recovery(app):
     assert result.returncode == 0 and pid_of(result) != worker
     supervisor = int(app.run('--msg', 'ppid').stdout.split()[0])
     os.kill(supervisor, signal.SIGKILL)
-    assert list((app.root/'run').glob('*.sock'))  # dead supervisor left its socket behind
+    path, = (app.root/'run').glob('*.sock')  # dead supervisor left its socket behind
     assert app.run().returncode == 0  # stale socket is removed and a new supervisor takes over
     assert app.run('--warmpy-stop').returncode == 0
 
-    h = hashlib.sha1(f'app:main|{sys.executable}'.encode()).hexdigest()[:16]
-    path = app.root/'run'/f'warmpy-{h}.sock'
     with socket.socket(socket.AF_UNIX) as server:
-        # chdir only for bind: Unix socket path-length limits also apply to pytest's temporary directories.
-        previous = os.getcwd()
-        os.chdir(path.parent)
-        try: server.bind(path.name)
-        finally: os.chdir(previous)
+        with _in_sockdir(path): server.bind(path.name)
         server.listen()
         server.settimeout(5)
         requests = []
@@ -160,9 +170,8 @@ def test_worker_supervisor_and_version_recovery(app):
             connection, _ = server.accept()
             with connection:
                 connection.settimeout(5)
-                connection.sendall(struct.pack('!I', 5) + b'WRONG')
-                length = struct.unpack('!I', connection.recv(4))[0]
-                requests.append(json.loads(connection.recv(length)))
+                _send_frame(connection, b'WRONG')
+                requests.append(json.loads(_recv_frame(connection)))
                 path.unlink()
         peer = threading.Thread(target=outdated)
         peer.start()
