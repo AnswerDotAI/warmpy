@@ -149,6 +149,8 @@ def test_queued_client_survives_worker_exit(app):
         _send_frame(queued, b'{"op":"stop"}')
         os.kill(worker, signal.SIGKILL)
         assert json.loads(_recv_frame(queued))['exit']==0
+    out,err = running.communicate(timeout=5)
+    assert running.returncode and not out and 'may have run' in err, (out,err)
 
 def test_worker_supervisor_and_version_recovery(app):
     worker = pid_of(app.run())
