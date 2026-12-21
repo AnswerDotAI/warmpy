@@ -17,6 +17,7 @@ def main(
 # - title: Warm CLI decorator
 
 import asyncio, hashlib, inspect, json, os, signal, socket, struct, subprocess, sys, threading, time, traceback
+from collections import deque
 from contextlib import suppress
 from functools import partial, wraps
 from importlib import import_module, metadata
@@ -48,9 +49,10 @@ def warm_parse(
         once,stop = _pop_flag('--warmpy-once'),_pop_flag('--warmpy-stop')
         if stop: return _stop_server(target)
         pargs,pa,pdb = parse_cli(func, pos=pos)
-        if pdb: return _cold_call(trace(func), pargs, pa)
-        if once or os.environ.get('WARMPY') == '0' or not hasattr(socket, 'send_fds'): return _cold_call(func, pargs, pa)
-        return _warm_call(func, target, pargs, pa, idle, workers)
+        if workers>0 and not (once or pdb) and os.environ.get('WARMPY')!='0' and hasattr(socket, 'send_fds'):
+            with suppress(Exception):
+                if (code := _warm_call(target, pargs, pa, idle, workers)) is not None: return code
+        return _run(trace(func) if pdb else func, pargs, pa)
     return _f
 
 
@@ -75,15 +77,14 @@ def _token(target):
 
 def _send_frame(s, data): s.sendall(struct.pack('!I', len(data)) + data)
 
-def _recvall(s, n):
-    buf = b''
+def _recvall(s, n, buf=b''):
     while len(buf) < n:
         got = s.recv(n - len(buf))
         if not got: raise ConnectionError('peer closed mid-frame')
         buf += got
     return buf
 
-def _recv_frame(s): return _recvall(s, struct.unpack('!I', _recvall(s, 4))[0])
+def _recv_frame(s, head=b''): return _recvall(s, struct.unpack('!I', _recvall(s, 4, head))[0])
 
 
 def _in_sockdir(path):
@@ -109,9 +110,7 @@ def _spawn(target, path, idle, workers):
     with open(path.with_suffix('.log'), 'ab') as logf:
         subprocess.Popen([sys.executable, '-m', 'warmpy', target, str(path), str(idle), str(workers)],
             stdin=subprocess.DEVNULL, stdout=logf, stderr=logf, start_new_session=True)
-
-def _await_server(path, tries=50):
-    for _ in range(tries):
+    for _ in range(50):
         s = _try_connect(path)
         if s is not None: return s
         time.sleep(0.1)
@@ -125,39 +124,31 @@ def _request(s, args, kw):
     try: return json.loads(_recv_frame(s))['exit']
     finally: signal.signal(signal.SIGINT, old)
 
-def _warm_call(func, target, args, kw, idle, workers):
-    try:
-        path, tok = _sockpath(target), _token(target)
-        for attempt in (1, 2):
-            s = _try_connect(path)
-            if s is None:
-                _spawn(target, path, idle, workers)
-                s = _await_server(path)
-                if s is None: break
-            with s:
-                if _recv_frame(s).decode() != tok:
-                    _send_frame(s, json.dumps(dict(op='stop')).encode())
-                    with suppress(Exception): _recv_frame(s)
-                    continue
-                return _request(s, args, kw)
-    except Exception: pass
-    return _cold_call(func, args, kw)  # any warmpy failure: run it here, slowly
-
-def _cold_call(func, args, kw):
-    try:
-        res = func(*args, **kw)
-        if inspect.isawaitable(res): res = asyncio.run(res)
-        return res
-    except KeyboardInterrupt: return 130
+def _stop(s):
+    _send_frame(s, b'{"op":"stop"}')
+    with suppress(ConnectionError): _recv_frame(s)
 
 def _stop_server(target):
-    s = _try_connect(_sockpath(target))
-    if s is None: return 0  # no server: already stopped
-    with s:
-        _recv_frame(s)
-        _send_frame(s, json.dumps(dict(op='stop')).encode())
-        with suppress(Exception): _recv_frame(s)
+    if s := _try_connect(_sockpath(target)):
+        with s:
+            _recv_frame(s)
+            _stop(s)
     return 0
+
+def _warm_call(target, args, kw, idle, workers):
+    path, tok = _sockpath(target), _token(target).encode()
+    for _ in range(2):
+        s = _try_connect(path) or _spawn(target, path, idle, workers)
+        if s is None: return
+        with s:
+            if _recv_frame(s) == tok: return _request(s, args, kw)
+            _stop(s)
+
+def _run(func, args, kw):
+    try:
+        res = func(*args, **kw)
+        return asyncio.run(res) if inspect.isawaitable(res) else res
+    except KeyboardInterrupt: return 130
 
 
 def _watch(conn, active):
@@ -178,9 +169,8 @@ def _exit_code(e):
 
 def _handle(conn, func):
     "Run one request from `conn` on the client's own stdio, cwd, and env; True means the client asked us to stop."
-    buf, fds, flags, addr = socket.recv_fds(conn, 4, 3)
-    n = struct.unpack('!I', buf + _recvall(conn, 4 - len(buf)))[0] if len(buf) < 4 else struct.unpack('!I', buf)[0]
-    req = json.loads(_recvall(conn, n))
+    buf, fds, _, _ = socket.recv_fds(conn, 4, 3)
+    req = json.loads(_recv_frame(conn, buf))
     if req['op'] == 'stop':
         _send_frame(conn, b'{"exit": 0}')
         return True
@@ -196,11 +186,9 @@ def _handle(conn, func):
     threading.Thread(target=_watch, args=(conn, active), daemon=True).start()
     code = 0
     try:
-        res = func(*req['args'], **req['kw'])
-        if inspect.isawaitable(res): res = asyncio.run(res)
+        res = _run(func, req['args'], req['kw'])
         if isinstance(res, int): code = res
     except SystemExit as e: code = _exit_code(e)
-    except KeyboardInterrupt: code = 130
     except Exception:
         traceback.print_exc()
         code = 1
@@ -237,20 +225,22 @@ class _Worker:
         self.proc = subprocess.Popen([sys.executable, '-m', 'warmpy', '--worker', target, str(wrk.fileno()), str(idle)],
             pass_fds=[wrk.fileno()], stdin=subprocess.DEVNULL)
         wrk.close()
-        self.busy,self.conn = False,None
+        self.conn = None
 
     def give(self, conn):
-        "Hand `conn` to the worker. It reads `conn` when its import is done. Keep this copy open until `done`. macOS breaks a connection that is closed while in transit."
+        "Keep the supervisor's copy open until completion. macOS breaks connections closed while in transit."
         socket.send_fds(self.ctl, [b'C'], [conn.fileno()])
-        self.busy,self.conn = True,conn
+        self.conn = conn
 
     def done(self):
-        "Close the supervisor's copy of a connection the worker has finished with"
-        self.busy = False
         if self.conn: self.conn.close()
+        self.conn = None
+        try: return self.ctl.recv(1)
+        except OSError: return b''
 
-def _supervise(target, path, idle, cap=4):
-    "Own the socket, never import the app, and hand each connection to an idle worker, spawning up to `cap` of them."
+
+def _supervise(target, path, idle, cap):
+    "Own the socket and assign pending requests to available workers."
     import selectors
     path = Path(path)
     sock = socket.socket(socket.AF_UNIX)
@@ -260,55 +250,45 @@ def _supervise(target, path, idle, cap=4):
     sock.listen()
     tok = _token(target).encode()
     sel = selectors.DefaultSelector()
-    sel.register(sock, selectors.EVENT_READ, None)
-    workers, pending, stopping = [], [], False
+    sel.register(sock, selectors.EVENT_READ)
+    workers, pending, stopping = [], deque(), False
 
     def drop(w):
         sel.unregister(w.ctl)
         w.ctl.close()
-        w.done()
         workers.remove(w)
 
-    def dispatch(conn):
-        w = next((o for o in workers if not o.busy), None)
-        if w is None:
-            if len(workers) >= cap:
-                pending.append(conn)
-                return
-            w = _Worker(target, idle)
-            workers.append(w)
-            sel.register(w.ctl, selectors.EVENT_READ, w)
-        try: w.give(conn)
-        except OSError:
-            drop(w)
-            dispatch(conn)
+    def dispatch():
+        while pending:
+            w = next((o for o in workers if o.conn is None), None)
+            if w is None:
+                if len(workers) >= cap: return
+                w = _Worker(target, idle)
+                workers.append(w)
+                sel.register(w.ctl, selectors.EVENT_READ, w)
+            try: w.give(pending[0])
+            except OSError: drop(w)
+            else: pending.popleft()
 
     try:
         while True:
             events = sel.select(timeout=idle)
-            if not events and not any(w.busy for w in workers): break
             for key, _ in events:
-                if key.data is None:
+                if w := key.data:
+                    status = w.done()
+                    if status != b'D': drop(w)
+                    if status == b'S': stopping = True
+                else:
                     conn, _ = sock.accept()
                     if stopping:
                         conn.close()
                         continue
-                    _send_frame(conn, tok)
-                    dispatch(conn)
-                else:
-                    w = key.data
-                    b = b''
-                    with suppress(OSError): b = w.ctl.recv(1)
-                    if b == b'S':
-                        stopping = True
-                        w.done()
-                    elif b == b'D':
-                        w.done()
-                        if pending: w.give(pending.pop(0))
-                    else: drop(w)  # EOF: the worker timed out or died
-            if stopping and not any(w.busy for w in workers) and not pending: break
-            if not workers and stopping: break
+                    try: _send_frame(conn, tok)
+                    except OSError: conn.close()
+                    else: pending.append(conn)
+            dispatch()
+            if (stopping or not events) and not any(w.conn for w in workers): break
     finally:
-        with suppress(OSError): Path(path).unlink()
-        for w in workers: w.ctl.close()  # EOF tells idle workers to exit
+        path.unlink(missing_ok=True)
+        for w in workers: w.ctl.close()
 
