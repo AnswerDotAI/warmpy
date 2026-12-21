@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.2
+
+### Bug Fixes
+
+- Resume queued calls after worker death ([#2](https://github.com/AnswerDotAI/warmpy/pull/2)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.1
 
 ### New Features
