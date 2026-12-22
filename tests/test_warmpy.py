@@ -34,11 +34,14 @@ def main(
 VAR_APP = r'''
 import os
 from warmpy import warm_parse
+from fastcore.script import CliError, is_cli
+from pathlib import Path
 
-@warm_parse
-def main(x:int, *ys:int, tot:bool=False):
-    "warmpy variadic test app"
-    print(f'{x+sum(ys) if tot else x} pid={os.getpid()}')
+@warm_parse(pos=['path'])
+async def main(path:Path=None, *ys:int, tot:bool=False):
+    if not ys: raise CliError('missing numbers')
+    if is_cli(main): print(f'{path.stem}:{sum(ys) if tot else ys[0]} pid={os.getpid()}')
+    return path
 '''
 
 
@@ -116,8 +119,13 @@ def test_transparent_calls_interrupt_and_restart(app):
     cold = app.run(env={'WARMPY': '0'})
     assert cold.returncode == 0 and pid_of(cold) != worker
     assert pid_of(app.run()) == worker  # bypass didn't stop or replace the warm worker
+    running = app.start('--msg', 'hold')
+    assert held(running)[1] == worker
     assert app.run('--warmpy-stop').returncode == 0
-    assert pid_of(app.run()) != worker
+    fresh = pid_of(app.run())
+    assert fresh != worker and pid_of(app.run()) == fresh
+    running.communicate(input='go\n', timeout=5)
+    assert running.returncode == 0
 
 
 @pytest.mark.parametrize('workers', [1, 4])
@@ -186,8 +194,11 @@ def test_worker_supervisor_and_version_recovery(app):
 
 def test_variadic_arguments_warm_and_cold(app):
     (app.root/'app.py').write_text(VAR_APP)
-    first = app.run('2', '3', '4', '--tot')
-    assert first.returncode == 0 and first.stdout.startswith('9 pid='), first.stderr
-    assert pid_of(app.run('2', '3', '4', '--tot')) == pid_of(first)
-    cold = app.run('2', '3', '4', '--tot', '--warmpy-once')
-    assert cold.returncode == 0 and cold.stdout.startswith('9 pid=') and pid_of(cold) != pid_of(first)
+    args = ['notes.md', '2', '3', '4', '--xtra', 'tot#1']
+    first = app.run(*args)
+    assert first.returncode == 0 and first.stdout.startswith('notes:9 pid='), first.stderr
+    assert pid_of(app.run(*args)) == pid_of(first)
+    cold = app.run(*args, '--warmpy-once')
+    assert cold.returncode == 0 and cold.stdout.startswith('notes:9 pid=') and pid_of(cold) != pid_of(first)
+    failure = app.run('notes.md')
+    assert failure.returncode == 1 and failure.stderr.strip() == 'missing numbers'

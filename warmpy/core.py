@@ -1,6 +1,6 @@
 """Keep Python CLIs warm by holding slow imports loaded in a background worker process.
 
-`warm_parse` replaces `fastcore.script.call_parse` so slow imports stay loaded across invocations. Argument parsing still runs in the calling process (`--help` and usage errors never start a worker), and stdin, stdout, stderr, cwd, environment variables, Ctrl-C, and exit codes behave like a normal command.
+`warm_parse` replaces `fastcore.script.call_parse`. The worker receives `sys.argv` and calls `fastcore.script.run_cli`, so arguments such as paths and enums keep their Python types. Help and debugging run in the caller. Invalid arguments can start a worker.
 
 Keep the decorated module lightweight and place heavy imports inside the function body. Pass `--warmpy-stop` to stop the background worker after editable changes, or `--warmpy-once` (or `WARMPY=0`) to run directly in the calling process.
 
@@ -16,16 +16,15 @@ def main(
 """
 # - title: Warm CLI decorator
 
-import asyncio, hashlib, inspect, json, os, signal, socket, struct, subprocess, sys, threading, time, traceback
+import hashlib, json, os, signal, socket, struct, subprocess, sys, threading, time, traceback
 from collections import deque
 from contextlib import suppress
 from functools import partial, wraps
 from importlib import import_module, metadata
 from pathlib import Path
 from typing import Callable
-from fastcore.script import parse_cli
+from fastcore.script import run_cli
 from fastcore.foundation import working_directory
-from fastcore.xtras import trace
 
 __all__ = ['warm_parse']
 
@@ -35,7 +34,7 @@ def warm_parse(
     *,
     idle: int = 1800,      # Seconds of inactivity before idle workers and supervisor exit
     workers: int = 4,      # Maximum concurrent background worker processes
-    pos: list[str] = None, # Parameter names exposed as positional CLI arguments (passed to `parse_cli`)
+    pos: list[str] = None, # Parameter names exposed as positional CLI arguments (passed to `run_cli`)
 ) -> Callable:             # Wrapped CLI entrypoint callable directly in Python or from `sys.argv`
     """Like `fastcore.script.call_parse`, running the function body in a warm background worker process.
 
@@ -46,20 +45,13 @@ def warm_parse(
     @wraps(func)
     def _f(*args, **kwargs):
         if args or kwargs: return func(*args, **kwargs)
-        once,stop = _pop_flag('--warmpy-once'),_pop_flag('--warmpy-stop')
-        if stop: return _stop_server(target)
-        pargs,pa,pdb = parse_cli(func, pos=pos)
-        if workers>0 and not (once or pdb) and os.environ.get('WARMPY')!='0' and hasattr(socket, 'send_fds'):
-            if (code := _warm_call(target, pargs, pa, idle, workers)) is not None: return code
-        return _run(trace(func) if pdb else func, pargs, pa)
+        flags = sys.argv[1:sys.argv.index('--')] if '--' in sys.argv else sys.argv[1:]
+        if '--warmpy-stop' in flags: return _stop_server(target)
+        if '--warmpy-once' in flags: sys.argv.remove('--warmpy-once')
+        elif {'-h','--help','--pdb'}.isdisjoint(flags):
+            if (code := _warm_call(target, pos, idle, workers)) is not None: return code
+        return _run(func, pos)
     return _f
-
-
-def _pop_flag(flag):
-    "Remove `flag` from `sys.argv`, returning whether it was there"
-    if flag not in sys.argv: return False
-    sys.argv.remove(flag)
-    return True
 
 def _sockpath(target):
     d = os.environ.get('XDG_RUNTIME_DIR')
@@ -72,7 +64,7 @@ def _token(target):
     top = target.split(':')[0].split('.')[0]
     try: pv = metadata.version(top)
     except Exception: pv = ''
-    return f'{metadata.version("warmpy")}|{top}={pv}|{sys.executable}'
+    return f'argv|{metadata.version("warmpy")}|{top}={pv}|{sys.executable}'
 
 def _send_frame(s, data): s.sendall(struct.pack('!I', len(data)) + data)
 
@@ -118,7 +110,7 @@ def _spawn(target, path, idle, workers):
 def _request(s, req):
     s.sendall(req)
     old = signal.signal(signal.SIGINT, lambda *a: s.sendall(b'\x03'))
-    try: return json.loads(_recv_frame(s))['exit']
+    try: return int(json.loads(_recv_frame(s))['exit'])
     finally: signal.signal(signal.SIGINT, old)
 
 def _stop(s):
@@ -132,30 +124,28 @@ def _stop_server(target):
             _stop(s)
     return 0
 
-def _warm_call(target, args, kw, idle, workers):
+def _warm_call(target, pos, idle, workers):
     "Return None only while it is safe to run the command locally."
-    s = None
+    if workers<=0 or os.environ.get('WARMPY')=='0' or not hasattr(socket, 'send_fds'): return
+    dispatched = False
     try:
-        req = json.dumps(dict(op='call', args=args, kw=kw, cwd=os.getcwd(), env=dict(os.environ))).encode()
+        req = json.dumps(dict(op='call', argv=sys.argv, pos=pos, cwd=os.getcwd(), env=dict(os.environ))).encode()
         path, tok = _sockpath(target), _token(target).encode()
         for _ in range(2):
             s = _try_connect(path) or _spawn(target, path, idle, workers)
             if s is None: return
-            if _recv_frame(s) == tok: break
-            with s: _stop(s)
-        else: return
-        socket.send_fds(s, [struct.pack('!I', len(req))], [0, 1, 2])
-    except Exception:
-        if s is not None: s.close()
-        return
-    with s:
-        try: return _request(s, req)
-        except Exception as e: raise SystemExit(f'warmpy: command may have run, no exit status received: {e}') from None
+            with s:
+                if _recv_frame(s) != tok:
+                    _stop(s)
+                    continue
+                if socket.send_fds(s, [struct.pack('!I', len(req))], [0, 1, 2]) != 4: return
+                dispatched = True
+                return _request(s, req)
+    except Exception as e:
+        if dispatched: raise SystemExit(f'warmpy: command may have run, no exit status received: {e}') from None
 
-def _run(func, args, kw):
-    try:
-        res = func(*args, **kw)
-        return asyncio.run(res) if inspect.isawaitable(res) else res
+def _run(func, pos):
+    try: return run_cli(func, pos=pos) or 0
     except KeyboardInterrupt: return 130
 
 
@@ -178,24 +168,21 @@ def _exit_code(e):
 def _handle(conn, func):
     "Run one request from `conn` on the client's own stdio, cwd, and env; True means the client asked us to stop."
     buf, fds, _, _ = socket.recv_fds(conn, 4, 3)
-    req = json.loads(_recv_frame(conn, buf))
-    if req['op'] == 'stop':
-        _send_frame(conn, b'{"exit": 0}')
-        return True
-    saved = [os.dup(i) for i in (0, 1, 2)]
-    for i, fd in enumerate(fds):
-        os.dup2(fd, i)
-        os.close(fd)
-    os.chdir(req['cwd'])
-    os.environ.clear()
-    os.environ.update(req['env'])
+    try:
+        req = json.loads(_recv_frame(conn, buf))
+        if req['op'] == 'stop': return True
+        os.chdir(req['cwd'])
+        os.environ.clear()
+        os.environ.update(req['env'])
+        saved = [os.dup(i) for i in (0, 1, 2)]
+        for i, fd in enumerate(fds): os.dup2(fd, i)
+    finally:
+        for fd in fds: os.close(fd)
     active = threading.Event()
     active.set()
     threading.Thread(target=_watch, args=(conn, active), daemon=True).start()
-    code = 0
-    try:
-        res = _run(func, req['args'], req['kw'])
-        if isinstance(res, int): code = res
+    sys.argv = req['argv']
+    try: code = _run(func, req['pos'])
     except SystemExit as e: code = _exit_code(e)
     except Exception:
         traceback.print_exc()
@@ -240,12 +227,6 @@ class _Worker:
         socket.send_fds(self.ctl, [b'C'], [conn.fileno()])
         self.conn = conn
 
-    def done(self):
-        if self.conn: self.conn.close()
-        self.conn = None
-        try: return self.ctl.recv(1)
-        except OSError: return b''
-
 
 def _supervise(target, path, idle, cap):
     "Own the socket and assign pending requests to available workers."
@@ -260,6 +241,14 @@ def _supervise(target, path, idle, cap):
     sel = selectors.DefaultSelector()
     sel.register(sock, selectors.EVENT_READ)
     workers, pending, stopping = [], deque(), False
+
+    def stop():
+        nonlocal stopping
+        if stopping: return
+        stopping = True
+        sel.unregister(sock)
+        sock.close()
+        path.unlink(missing_ok=True)
 
     def drop(w):
         sel.unregister(w.ctl)
@@ -283,20 +272,22 @@ def _supervise(target, path, idle, cap):
             events = sel.select(timeout=idle)
             for key, _ in events:
                 if w := key.data:
-                    status = w.done()
+                    try: status = w.ctl.recv(1)
+                    except OSError: status = b''
+                    if status == b'S':
+                        stop()
+                        with suppress(OSError): _send_frame(w.conn, b'{"exit": 0}')
+                    if w.conn: w.conn.close()
+                    w.conn = None
                     if status != b'D': drop(w)
-                    if status == b'S': stopping = True
-                else:
+                elif not stopping:
                     conn, _ = sock.accept()
-                    if stopping:
-                        conn.close()
-                        continue
                     try: _send_frame(conn, tok)
                     except OSError: conn.close()
                     else: pending.append(conn)
             dispatch()
             if (stopping or not events) and not any(w.conn for w in workers): break
     finally:
-        path.unlink(missing_ok=True)
+        stop()
         for w in workers: w.ctl.close()
 
