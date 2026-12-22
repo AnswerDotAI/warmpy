@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.4
+
+### Bug Fixes
+
+- Preserve typed CLI arguments in warm workers and fix restarts during active calls ([#4](https://github.com/AnswerDotAI/warmpy/pull/4)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.3
 
 ### Bug Fixes
