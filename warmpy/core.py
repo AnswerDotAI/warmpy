@@ -90,8 +90,9 @@ def _try_connect(path, patience=1.0):
         try:
             with _in_sockdir(path): s.connect(path.name)
             return s
-        except FileNotFoundError: return None
-        except OSError:
+        except OSError as e:
+            s.close()
+            if isinstance(e, FileNotFoundError): return None
             if time.monotonic() >= deadline:
                 with suppress(OSError): path.unlink()
                 return None
@@ -203,9 +204,9 @@ def _work(target, ctlfd, idle):
     func = getattr(import_module(mod), qual)
     func = getattr(func, '__wrapped__', func)
     ctl = socket.socket(fileno=ctlfd)
+    ctl.settimeout(idle)
     while True:
-        ctl.settimeout(idle)
-        try: buf, fds, flags, addr = socket.recv_fds(ctl, 1, 1)
+        try: buf, fds, _, _ = socket.recv_fds(ctl, 1, 1)
         except TimeoutError: break
         if not buf or not fds: break
         conn = socket.socket(fileno=fds[0])
@@ -240,14 +241,14 @@ def _supervise(target, path, idle, cap):
     tok = _token(target).encode()
     sel = selectors.DefaultSelector()
     sel.register(sock, selectors.EVENT_READ)
-    workers, pending, stopping = [], deque(), False
+    workers, pending = [], deque()
 
     def stop():
-        nonlocal stopping
-        if stopping: return
-        stopping = True
+        nonlocal sock
+        if sock is None: return
         sel.unregister(sock)
         sock.close()
+        sock = None
         path.unlink(missing_ok=True)
 
     def drop(w):
@@ -267,27 +268,31 @@ def _supervise(target, path, idle, cap):
             except OSError: drop(w)
             else: pending.popleft()
 
+    def finish(w):
+        try: status = w.ctl.recv(1)
+        except OSError: status = b''
+        if status == b'S':
+            stop()
+            with suppress(OSError): _send_frame(w.conn, b'{"exit": 0}')
+        if w.conn: w.conn.close()
+        w.conn = None
+        if status != b'D': drop(w)
+
+    def accept():
+        conn, _ = sock.accept()
+        try: _send_frame(conn, tok)
+        except OSError: conn.close()
+        else: pending.append(conn)
+
     try:
         while True:
-            events = sel.select(timeout=idle)
-            for key, _ in events:
-                if w := key.data:
-                    try: status = w.ctl.recv(1)
-                    except OSError: status = b''
-                    if status == b'S':
-                        stop()
-                        with suppress(OSError): _send_frame(w.conn, b'{"exit": 0}')
-                    if w.conn: w.conn.close()
-                    w.conn = None
-                    if status != b'D': drop(w)
-                elif not stopping:
-                    conn, _ = sock.accept()
-                    try: _send_frame(conn, tok)
-                    except OSError: conn.close()
-                    else: pending.append(conn)
+            for key, _ in sel.select(timeout=None if workers else idle):
+                if key.data: finish(key.data)
+                elif sock: accept()
             dispatch()
-            if (stopping or not events) and not any(w.conn for w in workers): break
+            if not workers or sock is None and not any(w.conn for w in workers): break
     finally:
         stop()
+        sel.close()
         for w in workers: w.ctl.close()
 
