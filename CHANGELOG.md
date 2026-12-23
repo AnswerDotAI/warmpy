@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.5
+
+### Bug Fixes
+
+- Exit the supervisor when the last idle worker leaves ([#5](https://github.com/AnswerDotAI/warmpy/pull/5)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.4
 
 ### Bug Fixes
