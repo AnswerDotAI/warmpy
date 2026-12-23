@@ -15,7 +15,7 @@ classifiers = [
 ]
 
 dependencies = ["fastcore>=2.3.31"]
-version = "0.1.5"
+version = "0.1.6"
 
 [project.optional-dependencies]
 dev = [
