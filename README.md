@@ -56,4 +56,4 @@ The function must not depend on module-level variables it changed during earlier
 
 ## Files
 
-The socket and a log of background-process errors live under `$XDG_RUNTIME_DIR`, or `~/.cache/warmpy` when that is unset. Each combination of function, Python executable, and package version gets its own socket.
+The socket and a log of background-process errors live under `$XDG_RUNTIME_DIR`, or `~/.cache/warmpy` when that is unset. Each combination of function and Python executable gets its own socket.
