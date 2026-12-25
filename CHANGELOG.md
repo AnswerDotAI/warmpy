@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.1.6
+
+### Bug Fixes
+
+- Leave the supervisor socket intact on unrelated connection errors ([#6](https://github.com/AnswerDotAI/warmpy/pull/6)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.1.5
 
 ### Bug Fixes
