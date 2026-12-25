@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable
 from fastcore.script import run_cli
 from fastcore.foundation import working_directory
+from fastcore.net import recv_exact, start_client, start_server, waitfor
 
 __all__ = ['warm_parse']
 
@@ -68,14 +69,9 @@ def _token(target):
 
 def _send_frame(s, data): s.sendall(struct.pack('!I', len(data)) + data)
 
-def _recvall(s, n, buf=b''):
-    while len(buf) < n:
-        got = s.recv(n - len(buf))
-        if not got: raise ConnectionError('peer closed mid-frame')
-        buf += got
-    return buf
-
-def _recv_frame(s, head=b''): return _recvall(s, struct.unpack('!I', _recvall(s, 4, head))[0])
+def _recv_frame(s, head=b''):
+    size, = struct.unpack('!I', head + recv_exact(s, 4-len(head)))
+    return recv_exact(s, size)
 
 
 def _in_sockdir(path):
@@ -86,15 +82,12 @@ def _try_connect(path, patience=1.0):
     "Connect to `path`. A refusal can be a server between bind and listen, so only unlink as stale after `patience` seconds."
     deadline = time.monotonic() + patience
     while True:
-        s = socket.socket(socket.AF_UNIX)
         try:
-            with _in_sockdir(path): s.connect(path.name)
-            return s
-        except OSError as e:
-            s.close()
-            if isinstance(e, FileNotFoundError): return None
+            with _in_sockdir(path): return start_client(path.name)
+        except FileNotFoundError: return None
+        except ConnectionRefusedError:
             if time.monotonic() >= deadline:
-                with suppress(OSError): path.unlink()
+                path.unlink(missing_ok=True)
                 return None
             time.sleep(0.05)
 
@@ -102,11 +95,7 @@ def _spawn(target, path, idle, workers):
     with open(path.with_suffix('.log'), 'ab') as logf:
         subprocess.Popen([sys.executable, '-m', 'warmpy', target, str(path), str(idle), str(workers)],
             stdin=subprocess.DEVNULL, stdout=logf, stderr=logf, start_new_session=True)
-    for _ in range(50):
-        s = _try_connect(path)
-        if s is not None: return s
-        time.sleep(0.1)
-    return None
+    return waitfor(partial(_try_connect, path), timeout=5)
 
 def _request(s, req):
     s.sendall(req)
@@ -133,9 +122,7 @@ def _warm_call(target, pos, idle, workers):
         req = json.dumps(dict(op='call', argv=sys.argv, pos=pos, cwd=os.getcwd(), env=dict(os.environ))).encode()
         path, tok = _sockpath(target), _token(target).encode()
         for _ in range(2):
-            s = _try_connect(path) or _spawn(target, path, idle, workers)
-            if s is None: return
-            with s:
+            with _try_connect(path) or _spawn(target, path, idle, workers) as s:
                 if _recv_frame(s) != tok:
                     _stop(s)
                     continue
@@ -224,70 +211,63 @@ class _Worker:
         self.conn = None
 
 
-def _supervise(target, path, idle, cap):
-    "Own the socket and assign pending requests to available workers."
-    import selectors
-    path = Path(path)
-    sock = socket.socket(socket.AF_UNIX)
-    try:
-        with _in_sockdir(path): sock.bind(path.name)
-    except OSError: return  # another supervisor won the race
-    sock.listen()
-    tok = _token(target).encode()
-    sel = selectors.DefaultSelector()
-    sel.register(sock, selectors.EVENT_READ)
-    workers, pending = [], deque()
+class _Supervisor:
+    "Own the listening socket and hand queued connections to free workers."
+    def __init__(self, target, path, idle, cap):
+        self.target,self.path,self.idle,self.cap = target,Path(path),idle,cap
+        self.token = _token(target).encode()
+        self.workers,self.pending = {},deque()
 
-    def stop():
-        nonlocal sock
-        if sock is None: return
-        sel.unregister(sock)
-        sock.close()
-        sock = None
-        path.unlink(missing_ok=True)
+    def stop(self):
+        if self.sock is None: return
+        self.sock.close()
+        self.sock = None
+        self.path.unlink(missing_ok=True)
 
-    def drop(w):
-        sel.unregister(w.ctl)
+    def drop(self, w):
+        del self.workers[w.ctl]
         w.ctl.close()
-        workers.remove(w)
 
-    def dispatch():
-        while pending:
-            w = next((o for o in workers if o.conn is None), None)
+    def dispatch(self):
+        while self.pending:
+            w = next((o for o in self.workers.values() if o.conn is None), None)
             if w is None:
-                if len(workers) >= cap: return
-                w = _Worker(target, idle)
-                workers.append(w)
-                sel.register(w.ctl, selectors.EVENT_READ, w)
-            try: socket.send_fds(w.ctl, [b'C'], [pending[0].fileno()])
-            except OSError: drop(w)
-            else: w.conn = pending.popleft()  # macOS needs our copy open until the worker has received it.
+                if len(self.workers) >= self.cap: return
+                w = _Worker(self.target, self.idle)
+                self.workers[w.ctl] = w
+            try: socket.send_fds(w.ctl, [b'C'], [self.pending[0].fileno()])
+            except OSError: self.drop(w)
+            else: w.conn = self.pending.popleft()  # macOS needs our copy open until the worker has received it.
 
-    def finish(w):
+    def finish(self, w):
         try: status = w.ctl.recv(1)
         except OSError: status = b''
         if status == b'S':
-            stop()
+            self.stop()
             with suppress(OSError): _send_frame(w.conn, b'{"exit": 0}')
         if w.conn: w.conn.close()
         w.conn = None
-        if status != b'D': drop(w)
+        if status != b'D': self.drop(w)
 
-    def accept():
-        conn, _ = sock.accept()
-        try: _send_frame(conn, tok)
+    def accept(self):
+        conn,_ = self.sock.accept()
+        try: _send_frame(conn, self.token)
         except OSError: conn.close()
-        else: pending.append(conn)
+        else: self.pending.append(conn)
 
-    try:
-        while True:
-            for key, _ in sel.select(timeout=None if workers else idle):
-                if key.data: finish(key.data)
-                elif sock: accept()
-            dispatch()
-            if not workers or sock is None and not any(w.conn for w in workers): break
-    finally:
-        stop()
-        sel.close()
-        for w in workers: w.ctl.close()
-
+    def run(self):
+        from multiprocessing.connection import wait
+        try:
+            with _in_sockdir(self.path): self.sock = start_server(self.path.name, reuse_addr=False)
+        except OSError: return  # another supervisor won the race
+        try:
+            while True:
+                readers = [self.sock, *self.workers] if self.sock else self.workers
+                for ch in wait(readers, None if self.workers else self.idle):
+                    if ch in self.workers: self.finish(self.workers[ch])
+                    elif self.sock: self.accept()
+                self.dispatch()
+                if not self.workers or not self.sock and not any(w.conn for w in self.workers.values()): break
+        finally:
+            self.stop()
+            for ctl in self.workers: ctl.close()
