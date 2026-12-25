@@ -223,11 +223,6 @@ class _Worker:
         wrk.close()
         self.conn = None
 
-    def give(self, conn):
-        "Keep the supervisor's copy open until completion. macOS breaks connections closed while in transit."
-        socket.send_fds(self.ctl, [b'C'], [conn.fileno()])
-        self.conn = conn
-
 
 def _supervise(target, path, idle, cap):
     "Own the socket and assign pending requests to available workers."
@@ -264,9 +259,9 @@ def _supervise(target, path, idle, cap):
                 w = _Worker(target, idle)
                 workers.append(w)
                 sel.register(w.ctl, selectors.EVENT_READ, w)
-            try: w.give(pending[0])
+            try: socket.send_fds(w.ctl, [b'C'], [pending[0].fileno()])
             except OSError: drop(w)
-            else: pending.popleft()
+            else: w.conn = pending.popleft()  # macOS needs our copy open until the worker has received it.
 
     def finish(w):
         try: status = w.ctl.recv(1)
