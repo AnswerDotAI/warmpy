@@ -165,10 +165,13 @@ def test_worker_supervisor_and_version_recovery(app):
     os.kill(worker, signal.SIGKILL)
     result = app.run()
     assert result.returncode == 0 and pid_of(result) != worker
-    supervisor = int(app.run('--msg', 'ppid').stdout.split()[0])
+    probe = app.run('--msg', 'ppid')
+    assert pid_of(probe) == pid_of(result)
+    supervisor = int(probe.stdout.split()[0])
     os.kill(supervisor, signal.SIGKILL)
     path, = (app.root/'run').glob('*.sock')  # dead supervisor left its socket behind
-    assert app.run().returncode == 0  # stale socket is removed and a new supervisor takes over
+    result = app.run()
+    assert result.returncode == 0 and pid_of(app.run()) == pid_of(result)
     assert app.run('--warmpy-stop').returncode == 0
 
     with socket.socket(socket.AF_UNIX) as server:
