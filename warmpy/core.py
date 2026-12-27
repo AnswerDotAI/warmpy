@@ -50,8 +50,9 @@ def warm_parse(
         if '--warmpy-stop' in flags: return _stop_server(target)
         if '--warmpy-once' in flags: sys.argv.remove('--warmpy-once')
         elif {'-h','--help','--pdb'}.isdisjoint(flags):
-            if (code := _warm_call(target, pos, idle, workers)) is not None: return code
-        return _run(func, pos)
+            if (code := _warm_call(target, idle, workers)) is not None: return code
+        return _f._run()
+    _f._run = partial(_run, func, pos)
     return _f
 
 def _sockpath(target):
@@ -114,12 +115,12 @@ def _stop_server(target):
             _stop(s)
     return 0
 
-def _warm_call(target, pos, idle, workers):
+def _warm_call(target, idle, workers):
     "Return None only while it is safe to run the command locally."
     if workers<=0 or os.environ.get('WARMPY')=='0' or not hasattr(socket, 'send_fds'): return
     dispatched = False
     try:
-        req = json.dumps(dict(op='call', argv=sys.argv, pos=pos, cwd=os.getcwd(), env=dict(os.environ))).encode()
+        req = json.dumps(dict(op='call', argv=sys.argv, cwd=os.getcwd(), env=dict(os.environ))).encode()
         path, tok = _sockpath(target), _token(target).encode()
         for _ in range(2):
             with _try_connect(path) or _spawn(target, path, idle, workers) as s:
@@ -153,7 +154,7 @@ def _exit_code(e):
     print(e.code, file=sys.stderr)
     return 1
 
-def _handle(conn, func):
+def _handle(conn, run):
     "Run one request from `conn` on the client's own stdio, cwd, and env; True means the client asked us to stop."
     buf, fds, _, _ = socket.recv_fds(conn, 4, 3)
     try:
@@ -170,7 +171,7 @@ def _handle(conn, func):
     active.set()
     threading.Thread(target=_watch, args=(conn, active), daemon=True).start()
     sys.argv = req['argv']
-    try: code = _run(func, req['pos'])
+    try: code = run()
     except SystemExit as e: code = _exit_code(e)
     except Exception:
         traceback.print_exc()
@@ -188,8 +189,7 @@ def _handle(conn, func):
 def _work(target, ctlfd, idle):
     "Worker: import `target` once, then serve connections handed over `ctlfd` one at a time."
     mod, qual = target.split(':')
-    func = getattr(import_module(mod), qual)
-    func = getattr(func, '__wrapped__', func)
+    run = getattr(import_module(mod), qual)._run
     ctl = socket.socket(fileno=ctlfd)
     ctl.settimeout(idle)
     while True:
@@ -198,7 +198,7 @@ def _work(target, ctlfd, idle):
         if not buf or not fds: break
         conn = socket.socket(fileno=fds[0])
         stop = False
-        with conn, suppress(Exception): stop = _handle(conn, func)
+        with conn, suppress(Exception): stop = _handle(conn, run)
         with suppress(OSError): ctl.sendall(b'S' if stop else b'D')
         if stop: break
 
